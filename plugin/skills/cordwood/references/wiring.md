@@ -140,3 +140,21 @@ No module of its own. Import `firestore()`, `auth()` and `tenantRef(db, tenantId
 - Pass `seen: undefined` while the list loads and after a failed read. Only `false` opens the tour.
 - In `onEnd`, post the ending unless `replay` is true.
 - `replayTour()` and `useCanReplay()` wire a "Show this screen's tour" menu item.
+
+## @cordwood/nfse
+
+`src/server/nfse.ts` exports `nfse` from `createNfse({ ambiente, certificado, emitente, serie, servico, numeracao, pendentes, log })`. Take `numeracao` and `pendentes` from `createFirestoreDpsCounter(db)` and `createFirestoreRetryStore(db)` in `@cordwood/nfse/firestore`.
+
+| Where | Calls |
+|---|---|
+| `POST /api/billing/webhook`, on `invoice.paid` | `nfse.emitir({ idempotencyKey: invoice.id, valor, tomador })` |
+| A scheduled job, every few minutes | `nfse.reprocessarPendentes()`, one run at a time |
+| An admin action | `nfse.cancelar(chaveAcesso, { codigo, texto })` |
+| The e-mail to the customer | `nfse.pdf(xml)`, the DANFSe |
+
+- Only for a company in Brazil that sells a service. Ask for the CNPJ, the municipality's IBGE code, the regime, `cTribNac` and `cNBS`. Never guess them.
+- The A1 certificate (`.pfx`) and its password come from the secret manager as `{ pfx, password }`. Never commit the file or put it in source.
+- Start with `ambiente: "producao_restrita"`, and check `municipioAderente(codMunicipio)` first.
+- The Stripe invoice id is the idempotency key, so a webhook delivered twice gives one note. Never wrap `emitir` in a retry loop: `pendente` with `naFila` is finished by `reprocessarPendentes`.
+- `emitir` throws `NfseRejeitada` (a fiscal rule; show `codigo`) and `NfseInvalida` (the data). Answer the webhook 200 anyway, and record the failure for an operator.
+- The client rules deny `nfseCounters`, `nfseNotas` and `nfsePendentes`, as every collection.
