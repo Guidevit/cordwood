@@ -1,0 +1,51 @@
+{
+  "name": "@cordwood/nfse",
+  "version": "0.0.0",
+  "description": "The national NFS-e (Padrão Nacional, Sefin Nacional) issued by the company itself, with no broker: emit, cancel, DANFSe and pending retries.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Guidevit/cordwood.git",
+    "directory": "packages/nfse"
+  },
+  "homepage": "https://github.com/Guidevit/cordwood/tree/main/packages/nfse#readme",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./firestore": {
+      "types": "./dist/firestore.d.ts",
+      "default": "./dist/firestore.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "open-nfse": "0.12.2"
+  },
+  "peerDependencies": {
+    "firebase-admin": ">=13"
+  },
+  "peerDependenciesMeta": {
+    "firebase-admin": {
+      "optional": true
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "devDependencies": {
+    "firebase-admin": "^14.5.0"
+  }
+}
