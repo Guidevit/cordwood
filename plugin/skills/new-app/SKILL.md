@@ -51,6 +51,8 @@ pnpm add @cordwood/firebase @cordwood/auth @cordwood/email @cordwood/billing @co
 pnpm add -D firebase-tools vitest
 ```
 
+The base leaves out `@cordwood/nfse`. Add it only when the user asks for the Brazilian NFS-e on each payment, through the `cordwood` skill.
+
 **Install the rule harness** before writing any code of your own. It is the `harness/` folder beside this file.
 
 | From `harness/` | To the project |

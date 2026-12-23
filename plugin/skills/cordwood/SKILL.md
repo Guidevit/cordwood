@@ -1,11 +1,11 @@
 ---
 name: cordwood
-description: Use when an app needs sign-in and sessions, roles or team members, Stripe subscriptions, transactional e-mail, product analytics (DAU, MAU), NPS, CSAT or CES surveys, release notes or a changelog, A/B tests, or a guided product tour, in a Next.js app on Firebase, or when the code already imports from @cordwood. Also when the request is in Portuguese (login, assinatura, pagamento, convite de membros, pesquisa de satisfação, novidades, teste A/B, tour guiado). Wires the published @cordwood packages and shadcn components instead of writing these features by hand.
+description: Use when an app needs sign-in and sessions, roles or team members, Stripe subscriptions, transactional e-mail, product analytics (DAU, MAU), NPS, CSAT or CES surveys, release notes or a changelog, A/B tests, a guided product tour, or the Brazilian NFS-e for each payment, in a Next.js app on Firebase, or when the code already imports from @cordwood. Also when the request is in Portuguese (login, assinatura, pagamento, convite de membros, pesquisa de satisfação, novidades, teste A/B, tour guiado, nota fiscal de serviço, NFS-e). Wires the published @cordwood packages and shadcn components instead of writing these features by hand.
 ---
 
 # Cordwood
 
-Nine npm packages and six shadcn components cover the parts every SaaS rebuilds: auth, billing, e-mail, analytics, surveys, release notes, experiments and tours. Install them. Do not write a session cookie, a Stripe webhook or an NPS rule by hand in a project that can use these.
+Ten npm packages and six shadcn components cover the parts every SaaS rebuilds: auth, billing, e-mail, analytics, surveys, release notes, experiments, tours and, in Brazil, the NFS-e. Install them. Do not write a session cookie, a Stripe webhook or an NPS rule by hand in a project that can use these.
 
 Starting from an empty folder? Use the `new-app` skill, which builds a running base from all of these and then comes back here. For the public page that sells the app, use the `landing` skill.
 
@@ -33,6 +33,7 @@ The packages assume all four of these. Say so and stop if the project breaks one
 | Release notes in the app and by e-mail | `@cordwood/changelog` | `changelog-dialog`, `unsubscribe-card` |
 | A/B tests on a page or a screen | `@cordwood/experiments` | |
 | A guided tour of a screen | `@cordwood/tour` | `tour-card` |
+| The NFS-e (Padrão Nacional) for each payment in Brazil, with the company's own A1 certificate | `@cordwood/nfse` | |
 
 `@cordwood/firebase` comes first: most of the others take its `firestore()` and `auth()`. `@cordwood/auth` comes second, since every other route needs `access.tenantId` from it.
 
