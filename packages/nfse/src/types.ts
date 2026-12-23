@@ -14,8 +14,11 @@ export type Emitente = {
    * `opSimpNac`: 1 not in the Simples Nacional, 2 MEI, 3 ME/EPP.
    * `regEspTrib`: 0 none, 1 cooperative, 2 estimate, 3 municipal microenterprise, 4 notary,
    * 5 self-employed professional, 6 professional partnership, 9 other.
+   * `regApTribSN`, required for ME/EPP and refused for the others (E0166, E0162): 1 federal and
+   * municipal taxes through the Simples Nacional, 2 federal through it and municipal outside,
+   * 3 both outside.
    */
-  regime: { opSimpNac: 1 | 2 | 3; regEspTrib: number };
+  regime: { opSimpNac: 1 | 2 | 3; regEspTrib: number; regApTribSN?: 1 | 2 | 3 };
 };
 
 /** The one service the company sells, as the first version issues a single service per company. */
@@ -39,7 +42,36 @@ export type Servico = {
    * - Not in the Simples Nacional (`opSimpNac` 1): `{ federal, estadual, municipal }`.
    */
   totalTributos?: { simplesNacional: number } | { federal: number; estadual: number; municipal: number };
+  /** The IBS/CBS group of the note. Required when `NfseConfig.ibsCbsObrigatorio` is set. */
+  ibsCbs?: IbsCbs;
 };
+
+/**
+ * The IBS/CBS group (`IBSCBS`) for a service sold in Brazil. The package computes no tax: the
+ * codes go as given. With this group, `cNBS` is required (E0322).
+ */
+export type IbsCbs = {
+  /** CST of IBS/CBS, 3 digits. */
+  cst: string;
+  /** Tax classification, 6 digits, in the CST's group (E0959). */
+  cClassTrib: string;
+  /** Presumed credit code, 2 digits. */
+  cCredPres?: string;
+  /** Regular taxation (`gTribRegular`). */
+  tributacaoRegular?: { cst: string; cClassTrib: string };
+  /** The customer is the final consumer. */
+  consumidorFinal?: boolean;
+  /** Operation indicator (`cIndOp`), 6 digits. */
+  cIndOp?: string;
+  /** Operation type (`tpOper`), 1 to 5. */
+  tpOper?: 1 | 2 | 3 | 4 | 5;
+};
+
+/**
+ * Checks one CEP. Resolves `true` when it exists and `false` when it does not. Throw when the
+ * service behind it is unreachable: `emitir` then answers `pendente`.
+ */
+export type CepCheck = (cep: string) => Promise<boolean>;
 
 /** A national address. */
 export type Endereco = {
@@ -64,13 +96,16 @@ export type Tomador = {
   endereco: Endereco;
 };
 
-/** Where the next DPS number comes from, per company and series. */
+export type Ambiente = "producao" | "producao_restrita";
+
+/** Where the next DPS number comes from, per environment, company and series. */
 export interface DpsCounter {
   /**
    * Returns the next number of the series: 1 to 15 digits, no leading zero. It must be atomic
-   * for one `{ cnpj, serie }`: two calls never return the same number.
+   * for one `{ ambiente, cnpj, serie }`: two calls never return the same number. Each environment
+   * counts apart.
    */
-  next(scope: { cnpj: string; serie: string }): Promise<string>;
+  next(scope: { ambiente: Ambiente; cnpj: string; serie: string }): Promise<string>;
 }
 
 /**
@@ -80,13 +115,16 @@ export interface DpsCounter {
 export type Nota =
   /** A call holds the key. `idDps` is set once the DPS has its number. `desde` is epoch ms. */
   | { status: "emitindo"; desde: number; idDps?: string }
-  /** The request failed for a transient reason and waits for `reprocessarPendentes`. */
+  /**
+   * The answer is unknown: a timeout, an unclear answer, a failure after the POST started. It
+   * waits for `reprocessarPendentes`. `motivo` is an error name or a code, never a message.
+   */
   | { status: "pendente"; desde: number; idDps: string; motivo: string }
   | { status: "emitida"; idDps: string; chaveAcesso: string; xml: string }
   /** Authorized, but the answer could not be read. Never issued again. */
   | { status: "ilegivel"; idDps: string; chaveAcesso: string; xml?: string }
   /** Refused by the Receita. Issued again only when the caller asks with `repetirRejeitada`. */
-  | { status: "rejeitada"; codigo: string; mensagem: string };
+  | { status: "rejeitada"; codigo: string; idDps?: string };
 
 /**
  * The package's persistence besides the counter. It holds two things:
@@ -104,8 +142,13 @@ export interface RetryStore {
    */
   reserve(key: string, nota: Nota): Promise<Nota | undefined>;
   write(key: string, nota: Nota): Promise<void>;
+  /**
+   * Replaces the key's note with `nota` only while its status is still `from`, in one atomic step.
+   * Resolves `true` when it replaced it.
+   */
+  take(key: string, from: Nota["status"], nota: Nota): Promise<boolean>;
   release(key: string): Promise<void>;
-  /** Every key whose note is `emitindo` or `pendente`. */
+  /** Every key whose note is `emitindo` or `pendente`. The package keys each one by environment. */
   open(): Promise<{ key: string; nota: Nota }[]>;
 
   savePending(id: string, data: string): Promise<void>;
@@ -113,7 +156,10 @@ export interface RetryStore {
   deletePending(id: string): Promise<void>;
 }
 
-/** One event for the app's log. It never carries the certificate, its password or the customer's data. */
+/**
+ * One event for the app's log. It never carries the certificate or its password, and a CPF, CNPJ
+ * or e-mail in a text is masked.
+ */
 export type NfseLog = {
   nivel: "debug" | "info" | "warn" | "error";
   evento: string;
@@ -121,8 +167,11 @@ export type NfseLog = {
 };
 
 export type NfseConfig = {
-  /** `producao_restrita` is the test environment. */
-  ambiente: "producao" | "producao_restrita";
+  /**
+   * `producao_restrita` is the test environment. The ledger, the pending requests and the counter
+   * keep each environment apart, so a note tested in one never counts in the other.
+   */
+  ambiente: Ambiente;
   /** From the secret manager, never from source. */
   certificado: Certificado;
   emitente: Emitente;
@@ -136,6 +185,13 @@ export type NfseConfig = {
   log?: (event: NfseLog) => void;
   /** How long one request to the Sefin may take. Default 60 s. */
   timeoutMs?: number;
+  /**
+   * How a CEP is checked before the DPS is sent. Default: open-nfse's lookup on ViaCEP. Pass your
+   * own check, or `false` to skip it.
+   */
+  validarCep?: CepCheck | false;
+  /** Refuse to start without `servico.ibsCbs`. Set it once IBS/CBS is mandatory for the company. */
+  ibsCbsObrigatorio?: boolean;
 };
 
 export type EmitirInput = {
@@ -155,7 +211,8 @@ export type Emitida = { status: "emitida"; chaveAcesso: string; xml: string };
 export type Ilegivel = { status: "ilegivel"; chaveAcesso: string; xml?: string };
 /**
  * Not issued yet. With `naFila`, `reprocessarPendentes` finishes it. Without it, nothing was sent
- * and no number was used: call `emitir` again later with the same key.
+ * and no number was used: call `emitir` again later with the same key. `motivo` is an error name
+ * or a code.
  */
 export type Pendente = { status: "pendente"; motivo: string; naFila: boolean };
 

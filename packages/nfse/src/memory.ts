@@ -2,12 +2,12 @@
 // database (see `@cordwood/nfse/firestore`).
 import type { DpsCounter, Nota, RetryStore } from "./types.js";
 
-/** A counter per `{ cnpj, serie }`. The first number is `start + 1`. */
+/** A counter per `{ ambiente, cnpj, serie }`. The first number is `start + 1`. */
 export function createInMemoryDpsCounter(start = 0): DpsCounter {
   const last = new Map<string, number>();
   return {
-    async next({ cnpj, serie }) {
-      const key = `${cnpj}/${serie}`;
+    async next({ ambiente, cnpj, serie }) {
+      const key = `${ambiente}/${cnpj}/${serie}`;
       const value = (last.get(key) ?? start) + 1;
       last.set(key, value);
       return String(value);
@@ -27,6 +27,11 @@ export function createInMemoryRetryStore(): RetryStore {
     },
     async write(key, nota) {
       notas.set(key, nota);
+    },
+    async take(key, from, nota) {
+      if (notas.get(key)?.status !== from) return false;
+      notas.set(key, nota);
+      return true;
     },
     async release(key) {
       notas.delete(key);

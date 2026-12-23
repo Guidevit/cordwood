@@ -2,7 +2,9 @@ export { createNfse } from "./nfse.js";
 export { NfseError, NfseInvalida, NfseRejeitada, type MensagemReceita } from "./errors.js";
 export { createInMemoryDpsCounter, createInMemoryRetryStore } from "./memory.js";
 export type {
+  Ambiente,
   CancelarResult,
+  CepCheck,
   Certificado,
   DpsCounter,
   Emitente,
@@ -10,6 +12,7 @@ export type {
   EmitirInput,
   EmitirResult,
   Endereco,
+  IbsCbs,
   Ilegivel,
   Nfse,
   NfseConfig,

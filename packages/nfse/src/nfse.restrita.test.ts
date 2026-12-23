@@ -7,6 +7,7 @@
 //   NFSE_COD_MUNICIPIO     IBGE, 7 digits
 //   NFSE_INSCRICAO_MUNICIPAL  optional
 //   NFSE_OP_SIMP_NAC       1, 2 or 3 (default 3, ME/EPP)
+//   NFSE_REG_AP_TRIB_SN    1, 2 or 3, for ME/EPP only (default 1)
 //   NFSE_P_TOT_TRIB_SN     Simples Nacional rate in percent, for ME/EPP (default 6)
 //   NFSE_CTRIBNAC          national service code, 6 digits
 //   NFSE_CNBS              NBS code, 9 digits
@@ -40,7 +41,11 @@ describe.skipIf(!usable)("against produção restrita", () => {
       cnpj: env("NFSE_CNPJ"),
       codMunicipio: env("NFSE_COD_MUNICIPIO"),
       ...(env("NFSE_INSCRICAO_MUNICIPAL") ? { inscricaoMunicipal: env("NFSE_INSCRICAO_MUNICIPAL") } : {}),
-      regime: { opSimpNac, regEspTrib: 0 },
+      regime: {
+        opSimpNac,
+        regEspTrib: 0,
+        ...(opSimpNac === 3 ? { regApTribSN: Number(env("NFSE_REG_AP_TRIB_SN") || "1") as 1 | 2 | 3 } : {}),
+      },
     },
     serie: env("NFSE_SERIE") || "00001",
     servico: {

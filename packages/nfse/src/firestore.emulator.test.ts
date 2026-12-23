@@ -16,7 +16,7 @@ const options = { counters: `nfseCounters_${run}`, notas: `nfseNotas_${run}`, pe
 describe("createFirestoreDpsCounter", () => {
   it("never gives the same number twice, even to calls made at once", async () => {
     const counter = createFirestoreDpsCounter(db, options);
-    const scope = { cnpj: "12345678000195", serie: "00001" };
+    const scope = { ambiente: "producao_restrita" as const, cnpj: "12345678000195", serie: "00001" };
     const numbers = await Promise.all(Array.from({ length: 20 }, () => counter.next(scope)));
     expect(new Set(numbers).size).toBe(20);
     expect(numbers.map(Number).sort((a, b) => a - b)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
@@ -24,9 +24,9 @@ describe("createFirestoreDpsCounter", () => {
 
   it("counts each series apart", async () => {
     const counter = createFirestoreDpsCounter(db, options);
-    expect(await counter.next({ cnpj: "12345678000195", serie: "00002" })).toBe("1");
-    expect(await counter.next({ cnpj: "12345678000195", serie: "00002" })).toBe("2");
-    expect(await counter.next({ cnpj: "12345678000195", serie: "00003" })).toBe("1");
+    expect(await counter.next({ ambiente: "producao_restrita", cnpj: "12345678000195", serie: "00002" })).toBe("1");
+    expect(await counter.next({ ambiente: "producao_restrita", cnpj: "12345678000195", serie: "00002" })).toBe("2");
+    expect(await counter.next({ ambiente: "producao_restrita", cnpj: "12345678000195", serie: "00003" })).toBe("1");
   });
 });
 
@@ -60,6 +60,22 @@ describe("createFirestoreRetryStore", () => {
     });
     await store.release(open);
     expect((await store.open()).map((entry) => entry.key)).not.toContain(open);
+  });
+
+  it("takes a key back only while it still holds the status asked for, once for calls made at once", async () => {
+    const key = `in_${randomUUID()}`;
+    await store.write(key, { status: "rejeitada", codigo: "E0718" });
+    const taken = await Promise.all(
+      Array.from({ length: 5 }, () => store.take(key, "rejeitada", { status: "emitindo", desde: 6 })),
+    );
+    expect(taken.filter(Boolean)).toHaveLength(1);
+    expect(await store.take(key, "rejeitada", { status: "emitindo", desde: 7 })).toBe(false);
+    expect(await store.take(`in_${randomUUID()}`, "rejeitada", { status: "emitindo", desde: 8 })).toBe(false);
+  });
+
+  it("counts each environment apart", async () => {
+    const counter = createFirestoreDpsCounter(db, options);
+    expect(await counter.next({ ambiente: "producao", cnpj: "12345678000195", serie: "00001" })).toBe("1");
   });
 
   it("keeps a key with a slash or dots", async () => {

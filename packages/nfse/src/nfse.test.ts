@@ -1,14 +1,25 @@
 // Unit tests on open-nfse's own fake client: no network, no certificate.
-import { UnreadableAuthorizedNfseError, type ReplayItem } from "open-nfse";
+import {
+  HttpStatusError,
+  InvalidCepError,
+  ReceitaRejectionError,
+  TimeoutError,
+  UnauthorizedError,
+  UnreadableAuthorizedNfseError,
+  type ReplayItem,
+} from "open-nfse";
 import { NfseClientFake } from "open-nfse/testing";
 import { beforeEach, describe, expect, it } from "vitest";
 import { NfseError, NfseInvalida, NfseRejeitada } from "./errors.js";
 import { createInMemoryDpsCounter, createInMemoryRetryStore } from "./memory.js";
-import { createNfse, createNfseWith, openRetryStore, type Cliente } from "./nfse.js";
+import { createNfse, createNfseWith, openRetryStore, semDados, type Cliente } from "./nfse.js";
 import type { DpsCounter, EmitirInput, NfseConfig, NfseLog, RetryStore } from "./types.js";
 
 const CNPJ = "11222333000181";
 const SAO_PAULO = "3550308";
+/** The package keys every note by environment: this is the test config's. */
+const K = (key: string) => `producao_restrita/${key}`;
+const OLD = () => Date.now() - 11 * 60_000;
 
 const input = (idempotencyKey: string, overrides: Partial<EmitirInput> = {}): EmitirInput => ({
   idempotencyKey,
@@ -29,13 +40,27 @@ const input = (idempotencyKey: string, overrides: Partial<EmitirInput> = {}): Em
   ...overrides,
 });
 
-/** The fake, with a count of the calls that would reach the Sefin's POST. */
-function counted(fake: NfseClientFake<"nt009">) {
-  const calls = { posts: 0, checks: 0 };
+type Params = { dryRun?: boolean; cepValidator?: unknown; skipCepValidation?: boolean };
+
+/**
+ * The fake, with a count of the calls that would reach the Sefin's POST. `post` replaces what the
+ * POST does; `check` what the dry run does.
+ */
+function counted(
+  fake: NfseClientFake<"nt009">,
+  hooks: { post?: (params: Params) => Promise<unknown>; check?: (params: Params) => Promise<unknown> } = {},
+) {
+  const calls = { posts: 0, checks: 0, params: [] as Params[] };
   const client: Cliente = {
-    emitir: (async (params: { dryRun?: boolean }) => {
-      if (params.dryRun) calls.checks++;
-      else calls.posts++;
+    emitir: (async (params: Params) => {
+      calls.params.push(params);
+      if (params.dryRun) {
+        calls.checks++;
+        if (hooks.check) return hooks.check(params);
+      } else {
+        calls.posts++;
+        if (hooks.post) return hooks.post(params);
+      }
       return fake.emitir(params as never);
     }) as unknown as Cliente["emitir"],
     cancelar: (params) => fake.cancelar(params),
@@ -50,9 +75,9 @@ function counted(fake: NfseClientFake<"nt009">) {
 
 function countingCounter(): DpsCounter & { calls: number } {
   const inner = createInMemoryDpsCounter();
-  const counter = {
+  const counter: DpsCounter & { calls: number } = {
     calls: 0,
-    next(scope: { cnpj: string; serie: string }) {
+    next(scope) {
       counter.calls++;
       return inner.next(scope);
     },
@@ -88,6 +113,13 @@ beforeEach(() => {
   };
 });
 
+/** The DPS id the ledger holds for an open key. */
+async function idDpsOf(key: string): Promise<string> {
+  const nota = (await store.open()).find((entry) => entry.key === K(key))?.nota;
+  if (!nota || (nota.status !== "pendente" && nota.status !== "emitindo") || !nota.idDps) throw new Error("no open DPS");
+  return nota.idDps;
+}
+
 describe("emitir", () => {
   it("issues the note and records it under the key", async () => {
     const { client, calls } = counted(fake);
@@ -98,7 +130,8 @@ describe("emitir", () => {
     expect(result.chaveAcesso).toMatch(/^[0-9A-Z]{50}$/);
     expect(result.xml).toContain(result.chaveAcesso);
     expect(fake.emittedChaves).toEqual([result.chaveAcesso]);
-    expect(calls).toEqual({ posts: 1, checks: 1 });
+    expect(calls.posts).toBe(1);
+    expect(calls.checks).toBe(1);
     expect(counter.calls).toBe(1);
     expect(await store.open()).toEqual([]);
   });
@@ -115,8 +148,7 @@ describe("emitir", () => {
   });
 
   it("lets only one of two calls at once issue the note", async () => {
-    const { client } = counted(fake);
-    const nfse = createNfseWith(client, config);
+    const nfse = createNfseWith(counted(fake).client, config);
     const results = await Promise.all([nfse.emitir(input("in_3")), nfse.emitir(input("in_3"))]);
     expect(results.map((r) => r.status).sort()).toEqual(["emitida", "pendente"]);
     expect(fake.emittedChaves).toHaveLength(1);
@@ -135,14 +167,10 @@ describe("emitir", () => {
     const { client, calls } = counted(fake);
     const nfse = createNfseWith(client, config);
     fake.failNextEmit({ kind: "transient", message: "timeout" });
-    const result = await nfse.emitir(input("in_4"));
-    expect(result).toEqual({ status: "pendente", motivo: expect.any(String), naFila: true });
-    const [open] = await store.open();
-    expect(open?.key).toBe("in_4");
-    expect(open?.nota).toMatchObject({ status: "pendente", idDps: expect.stringMatching(/^DPS\d{7}2/) });
+    expect(await nfse.emitir(input("in_4"))).toEqual({ status: "pendente", motivo: "TimeoutError", naFila: true });
+    expect(await idDpsOf("in_4")).toMatch(/^DPS\d{7}2/);
 
-    const again = await nfse.emitir(input("in_4"));
-    expect(again.status).toBe("pendente");
+    expect((await nfse.emitir(input("in_4"))).status).toBe("pendente");
     expect(calls.posts).toBe(1);
     expect(counter.calls).toBe(1);
     expect(fake.emittedChaves).toEqual([]);
@@ -165,15 +193,19 @@ describe("emitir", () => {
     expect(calls.posts).toBe(2);
   });
 
-  it("stops an invalid CPF before any number is taken, and frees the key", async () => {
+  it("stops an invalid CPF before any number is taken, frees the key, and keeps the CPF out of the error", async () => {
     const { client, calls } = counted(fake);
     const nfse = createNfseWith(client, config);
     const bad = input("in_6");
     bad.tomador.documento = { cpf: "12345678900" };
-    await expect(nfse.emitir(bad)).rejects.toBeInstanceOf(NfseInvalida);
+    const error = await nfse.emitir(bad).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(NfseInvalida);
+    expect((error as NfseInvalida).regra).toMatch(/^cpf:/);
+    expect((error as Error).message).not.toContain("12345678900");
+    expect((error as Error).cause).toBeUndefined();
     expect(calls.posts).toBe(0);
     expect(counter.calls).toBe(0);
-    expect(await store.reserve("in_6", { status: "emitindo", desde: 0 })).toBeUndefined();
+    expect(await store.reserve(K("in_6"), { status: "emitindo", desde: 0 })).toBeUndefined();
   });
 
   it("refuses an empty key and a value of zero", async () => {
@@ -183,34 +215,146 @@ describe("emitir", () => {
   });
 
   it("stores an authorized note it could not read, and never issues it again", async () => {
-    const { client } = counted(fake);
-    let posts = 0;
-    const unreadable: Cliente = {
-      ...client,
-      emitir: (async (params: { dryRun?: boolean }) => {
-        if (params.dryRun) return client.emitir(params as never);
-        posts++;
+    const { client, calls } = counted(fake, {
+      post: async () => {
         throw new UnreadableAuthorizedNfseError({
           chaveAcesso: "3".repeat(50),
           idDps: "DPS",
           xmlNfse: "<NFSe/>",
           cause: new Error("parser"),
         });
-      }) as unknown as Cliente["emitir"],
-    };
-    const nfse = createNfseWith(unreadable, config);
+      },
+    });
+    const nfse = createNfseWith(client, config);
     const first = await nfse.emitir(input("in_8"));
     expect(first).toEqual({ status: "ilegivel", chaveAcesso: "3".repeat(50), xml: "<NFSe/>" });
     expect(await nfse.emitir(input("in_8"))).toEqual(first);
-    expect(posts).toBe(1);
+    expect(calls.posts).toBe(1);
     expect(logs.some((l) => l.evento === "nfse.emitir.autorizada_ilegivel")).toBe(true);
+  });
+});
+
+describe("regimes", () => {
+  it("issues for a company outside the Simples Nacional, a MEI and an ME/EPP", async () => {
+    const regimes: Pick<NfseConfig, "emitente" | "servico">[] = [
+      { emitente: config.emitente, servico: config.servico },
+      {
+        emitente: { ...config.emitente, regime: { opSimpNac: 2, regEspTrib: 0 } },
+        servico: { ...config.servico, totalTributos: undefined },
+      },
+      {
+        emitente: { ...config.emitente, regime: { opSimpNac: 3, regEspTrib: 0, regApTribSN: 1 } },
+        servico: { ...config.servico, totalTributos: { simplesNacional: 6 } },
+      },
+    ];
+    for (const [i, regime] of regimes.entries()) {
+      const nfse = createNfseWith(counted(fake).client, { ...config, ...regime });
+      expect((await nfse.emitir(input(`in_regime_${i}`))).status).toBe("emitida");
+    }
+  });
+
+  it("asks for regApTribSN for ME/EPP and refuses it for the others", () => {
+    const me = { ...config.emitente, regime: { opSimpNac: 3 as const, regEspTrib: 0 } };
+    expect(() => createNfseWith(counted(fake).client, { ...config, emitente: me })).toThrow(/E0166/);
+    const out = { ...config.emitente, regime: { opSimpNac: 1 as const, regEspTrib: 0, regApTribSN: 1 as const } };
+    expect(() => createNfseWith(counted(fake).client, { ...config, emitente: out })).toThrow(/E0162/);
+  });
+});
+
+describe("after the POST started", () => {
+  it.each([
+    ["a 408 from a gateway", () => new HttpStatusError(408, "<html>timeout</html>")],
+    ["a 409", () => new HttpStatusError(409, undefined)],
+    ["a failure to save the pending entry", () => new Error("store down")],
+    ["a timeout thrown past open-nfse", () => new TimeoutError(60_000)],
+  ])("keeps the key and its DPS id on %s", async (_, make) => {
+    const { client, calls } = counted(fake, { post: async () => { throw make(); } });
+    const nfse = createNfseWith(client, config);
+    const result = await nfse.emitir(input("in_20"));
+    expect(result).toMatchObject({ status: "pendente", naFila: true });
+    expect(await idDpsOf("in_20")).toMatch(/^DPS/);
+    expect((await nfse.emitir(input("in_20"))).status).toBe("pendente");
+    expect(calls.posts).toBe(1);
+  });
+
+  it.each(["UNKNOWN", "E0014"])("does not take %s as a refusal", async (codigo) => {
+    const { client } = counted(fake, {
+      post: async () => {
+        throw new ReceitaRejectionError({ mensagens: [{ codigo, descricao: "unclear" }] });
+      },
+    });
+    const nfse = createNfseWith(client, config);
+    expect(await nfse.emitir(input("in_21"))).toEqual({ status: "pendente", motivo: codigo, naFila: true });
+  });
+
+  it("frees the key when the Sefin refuses the certificate", async () => {
+    const { client } = counted(fake, { post: async () => { throw new UnauthorizedError(undefined); } });
+    const nfse = createNfseWith(client, config);
+    await expect(nfse.emitir(input("in_22"))).rejects.toBeInstanceOf(NfseError);
+    expect(await store.open()).toEqual([]);
+  });
+});
+
+describe("repetirRejeitada", () => {
+  it("lets only one of two calls at once take the refused key back", async () => {
+    const { client, calls } = counted(fake);
+    const nfse = createNfseWith(client, config);
+    await store.write(K("in_30"), { status: "rejeitada", codigo: "E0718" });
+    const again = input("in_30", { repetirRejeitada: true });
+    const results = await Promise.all([nfse.emitir(again), nfse.emitir(again)]);
+    expect(results.map((r) => r.status).sort()).toEqual(["emitida", "pendente"]);
+    expect(calls.posts).toBe(1);
+  });
+
+  it("returns the note the refused DPS became instead of issuing a second one", async () => {
+    const { client, calls } = counted(fake);
+    const nfse = createNfseWith(client, config);
+    const issued = await nfse.emitir(input("in_31"));
+    if (issued.status !== "emitida") throw new Error("expected a note");
+    const idDps = (await fake.fetchByChave(issued.chaveAcesso)).nfse.infNFSe.DPS.infDPS.Id;
+    await store.write(K("in_31"), { status: "rejeitada", codigo: "E0014", idDps });
+    expect(await nfse.emitir(input("in_31", { repetirRejeitada: true }))).toEqual(issued);
+    expect(calls.posts).toBe(1);
+  });
+});
+
+describe("the CEP check", () => {
+  it("answers pendente, with nothing sent, when the CEP service is out", async () => {
+    const { client, calls } = counted(fake, {
+      check: async () => {
+        throw new InvalidCepError("01310100", "api_unavailable", "HTTP 503");
+      },
+    });
+    const nfse = createNfseWith(client, config);
+    expect(await nfse.emitir(input("in_40"))).toEqual({ status: "pendente", motivo: "cep:api_unavailable", naFila: false });
+    expect(calls.posts).toBe(0);
+    expect(counter.calls).toBe(0);
+    expect(await store.open()).toEqual([]);
+  });
+
+  it("uses the app's own check, and skips it when told to", async () => {
+    const checked: string[] = [];
+    const own = counted(fake);
+    await createNfseWith(own.client, { ...config, validarCep: async (cep) => (checked.push(cep), true) }).emitir(input("in_41"));
+    const validator = own.calls.params[0]?.cepValidator as { validate(cep: string): Promise<unknown> };
+    await validator.validate("01310100");
+    expect(checked).toEqual(["01310100"]);
+    await expect(
+      createNfseWith(own.client, { ...config, validarCep: async () => false }).emitir(input("in_42")),
+    ).resolves.toBeTruthy();
+    const refusing = own.calls.params.at(-2)?.cepValidator as { validate(cep: string): Promise<unknown> };
+    await expect(refusing.validate("00000000")).rejects.toMatchObject({ reason: "not_found" });
+
+    const skip = counted(fake);
+    await createNfseWith(skip.client, { ...config, validarCep: false }).emitir(input("in_43"));
+    expect(skip.calls.params[0]?.skipCepValidation).toBe(true);
   });
 });
 
 describe("reprocessarPendentes", () => {
   it("records the note a replay authorized", async () => {
-    const { client } = counted(fake);
     // open-nfse's replay: it sends the stored entry again, gets the note and drops the entry.
+    const { client } = counted(fake);
     const replaying: Cliente = {
       ...client,
       replayPendingEvents: async (pending) => {
@@ -226,11 +370,10 @@ describe("reprocessarPendentes", () => {
     const nfse = createNfseWith(replaying, config);
     fake.failNextEmit({ kind: "transient" });
     await nfse.emitir(input("in_9"));
-    const [open] = await store.open();
-    const idDps = open?.nota.status === "pendente" ? open.nota.idDps : "";
+    const idDps = await idDpsOf("in_9");
     // The entry the real client saves on retry_pending (the fake saves none).
     const now = new Date();
-    await openRetryStore(store).save({
+    await openRetryStore(store, "producao_restrita").save({
       id: `emission:${idDps}`,
       kind: "emission",
       idDps,
@@ -255,26 +398,27 @@ describe("reprocessarPendentes", () => {
     expect(await store.listPending()).toEqual([]);
   });
 
-  it("frees a pending key when the Sefin has no note for its DPS and nothing waits for it", async () => {
+  it("frees an old pending key when the Sefin has no note for its DPS and nothing waits for it", async () => {
     const nfse = createNfseWith(counted(fake).client, config);
     fake.failNextEmit({ kind: "transient" });
     await nfse.emitir(input("in_10"));
+    // Young, it is left alone: the Sefin may not show the note yet.
+    expect(await nfse.reprocessarPendentes()).toEqual([]);
+    const idDps = await idDpsOf("in_10");
+    await store.write(K("in_10"), { status: "pendente", desde: OLD(), idDps, motivo: "TimeoutError" });
     expect(await nfse.reprocessarPendentes()).toEqual([
       { tipo: "emissao", idempotencyKey: "in_10", resultado: "liberada" },
     ]);
-    const result = await nfse.emitir(input("in_10"));
-    expect(result.status).toBe("emitida");
+    expect((await nfse.emitir(input("in_10"))).status).toBe("emitida");
   });
 
   it("finds the note of a call that stopped after the POST", async () => {
-    const { client } = counted(fake);
-    const nfse = createNfseWith(client, config);
+    const nfse = createNfseWith(counted(fake).client, config);
     const issued = await nfse.emitir(input("in_11"));
     if (issued.status !== "emitida") throw new Error("expected a note");
-    expect(await store.open()).toEqual([]);
-    // A crash: the ledger still says `emitindo`, ten minutes ago, with the DPS id.
+    // A crash: the ledger still says `emitindo`, eleven minutes ago, with the DPS id.
     const idDps = (await fake.fetchByChave(issued.chaveAcesso)).nfse.infNFSe.DPS.infDPS.Id;
-    await store.write("in_11", { status: "emitindo", desde: Date.now() - 11 * 60_000, idDps });
+    await store.write(K("in_11"), { status: "emitindo", desde: OLD(), idDps });
     expect(await nfse.reprocessarPendentes()).toEqual([
       { tipo: "emissao", idempotencyKey: "in_11", resultado: "emitida", chaveAcesso: issued.chaveAcesso },
     ]);
@@ -282,9 +426,9 @@ describe("reprocessarPendentes", () => {
 
   it("leaves a call in flight alone", async () => {
     const nfse = createNfseWith(counted(fake).client, config);
-    await store.write("in_12", { status: "emitindo", desde: Date.now() });
+    await store.write(K("in_12"), { status: "emitindo", desde: Date.now() });
     expect(await nfse.reprocessarPendentes()).toEqual([]);
-    expect((await store.open()).map((e) => e.key)).toEqual(["in_12"]);
+    expect((await store.open()).map((e) => e.key)).toEqual([K("in_12")]);
   });
 });
 
@@ -318,7 +462,44 @@ describe("cancelar", () => {
   });
 });
 
+describe("IBS/CBS", () => {
+  it("sends the group when the service has one", async () => {
+    const { client, calls } = counted(fake);
+    const servico = { ...config.servico, ibsCbs: { cst: "000", cClassTrib: "000001", consumidorFinal: true } };
+    const nfse = createNfseWith(client, { ...config, servico });
+    expect((await nfse.emitir(input("in_50"))).status).toBe("emitida");
+    expect(calls.params[0]).toMatchObject({ ibsCbs: { classificacao: { CST: "000", cClassTrib: "000001" }, indFinal: "1" } });
+  });
+
+  it("refuses to start without it when the config makes it mandatory", () => {
+    expect(() => createNfseWith(counted(fake).client, { ...config, ibsCbsObrigatorio: true })).toThrow(/ibsCbs/);
+  });
+});
+
+describe("environments", () => {
+  it("keeps producao_restrita and producao apart in one store", async () => {
+    const restrita = createNfseWith(counted(fake).client, config);
+    const producao = createNfseWith(counted(new NfseClientFake({ layout: "nt009" })).client, {
+      ...config,
+      ambiente: "producao",
+    });
+    expect((await restrita.emitir(input("in_60"))).status).toBe("emitida");
+    expect((await producao.emitir(input("in_60"))).status).toBe("emitida");
+    fake.failNextEmit({ kind: "transient" });
+    await restrita.emitir(input("in_61"));
+    await store.write(K("in_61"), { status: "pendente", desde: OLD(), idDps: await idDpsOf("in_61"), motivo: "x" });
+    expect(await producao.reprocessarPendentes()).toEqual([]);
+  });
+});
+
 describe("the rest", () => {
+  it("masks a CPF, a CNPJ and an e-mail in a text, and leaves DPS ids alone", () => {
+    const id = "DPS355030821122233300018100001000000000000001";
+    expect(semDados(`CPF 529.982.247-25 / 52998224725, CNPJ 11.222.333/0001-81, ana@example.org, ${id}`)).toBe(
+      `CPF *** / ***, CNPJ ***, ***, ${id}`,
+    );
+  });
+
   it("reads the adherence to the national emitter", async () => {
     fake.seed.convenio(SAO_PAULO, {
       parametrosConvenio: {
@@ -342,7 +523,7 @@ describe("the rest", () => {
 
   it("keeps the pending entries' dates as dates", async () => {
     const at = new Date("2026-12-20T10:00:00Z");
-    const adapter = openRetryStore(store);
+    const adapter = openRetryStore(store, "producao_restrita");
     await adapter.save({
       id: "emission:x",
       kind: "emission",
@@ -359,6 +540,7 @@ describe("the rest", () => {
     const [entry] = await adapter.list();
     expect(entry?.firstAttemptAt).toEqual(at);
     expect(entry?.notBefore).toBeInstanceOf(Date);
+    expect(await openRetryStore(store, "producao").list()).toEqual([]);
   });
 
   it("refuses a config it cannot use", () => {

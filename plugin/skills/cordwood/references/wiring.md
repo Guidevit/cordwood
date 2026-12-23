@@ -153,6 +153,7 @@ No module of its own. Import `firestore()`, `auth()` and `tenantRef(db, tenantId
 | The e-mail to the customer | `nfse.pdf(xml)`, the DANFSe |
 
 - Only for a company in Brazil that sells a service. Ask for the CNPJ, the municipality's IBGE code, the regime, `cTribNac` and `cNBS`. Never guess them.
+- An ME/EPP (`opSimpNac` 3) also needs `regApTribSN`. Ask whether IBS/CBS already applies to the company: then set `servico.ibsCbs` and `ibsCbsObrigatorio: true`.
 - The A1 certificate (`.pfx`) and its password come from the secret manager as `{ pfx, password }`. Never commit the file or put it in source.
 - Start with `ambiente: "producao_restrita"`, and check `municipioAderente(codMunicipio)` first.
 - The Stripe invoice id is the idempotency key, so a webhook delivered twice gives one note. Never wrap `emitir` in a retry loop: `pendente` with `naFila` is finished by `reprocessarPendentes`.

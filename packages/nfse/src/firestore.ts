@@ -4,7 +4,7 @@ import type { DocumentData, Firestore } from "firebase-admin/firestore";
 import type { DpsCounter, Nota, RetryStore } from "./types.js";
 
 export type FirestoreNfseOptions = {
-  /** The collection of counters, one document per CNPJ and series. Default `nfseCounters`. */
+  /** The collection of counters, one document per environment, CNPJ and series. Default `nfseCounters`. */
   counters?: string;
   /** The ledger, one document per idempotency key. Default `nfseNotas`. */
   notas?: string;
@@ -22,14 +22,14 @@ const docId = (value: string) => encodeURIComponent(value).replaceAll(".", "%2E"
 export function createFirestoreDpsCounter(db: Firestore, options: FirestoreNfseOptions = {}): DpsCounter {
   const collection = db.collection(options.counters ?? "nfseCounters");
   return {
-    next({ cnpj, serie }) {
-      const ref = collection.doc(docId(`${cnpj}_${serie}`));
+    next({ ambiente, cnpj, serie }) {
+      const ref = collection.doc(docId(`${ambiente}_${cnpj}_${serie}`));
       return db.runTransaction(async (tx) => {
         const snapshot = await tx.get(ref);
         const last = snapshot.exists ? Number(snapshot.get("last")) : 0;
         if (!Number.isSafeInteger(last) || last < 0) throw new Error(`counter ${ref.id} holds no number`);
         const value = last + 1;
-        tx.set(ref, { cnpj, serie, last: value, updatedAt: new Date() });
+        tx.set(ref, { ambiente, cnpj, serie, last: value, updatedAt: new Date() });
         return String(value);
       });
     },
@@ -64,6 +64,15 @@ export function createFirestoreRetryStore(db: Firestore, options: FirestoreNfseO
     },
     async write(key, nota) {
       await notas.doc(docId(key)).set({ key, ...nota });
+    },
+    take(key, from, nota) {
+      const ref = notas.doc(docId(key));
+      return db.runTransaction(async (tx) => {
+        const snapshot = await tx.get(ref);
+        if (!snapshot.exists || snapshot.get("status") !== from) return false;
+        tx.set(ref, { key, ...nota });
+        return true;
+      });
     },
     async release(key) {
       await notas.doc(docId(key)).delete();
