@@ -69,7 +69,9 @@ The regime decides two fields:
 
 ### IBS/CBS
 
-`servico.ibsCbs` adds the IBS/CBS group: `{ cst, cClassTrib }`, plus `cCredPres`, `tributacaoRegular`, `consumidorFinal`, `cIndOp` and `tpOper` when they apply. The package computes no tax, and the group needs `cNBS` (E0322).
+`servico.ibsCbs` adds the IBS/CBS group: `{ cst, cClassTrib, consumidorFinal, cIndOp }`, plus `cCredPres`, `tributacaoRegular` and `tpOper` when they apply. The package computes no tax, and the group needs `cNBS` (E0322).
+
+Once the group is sent, every field it requires must be there (official notice of 29/10/2026). The XML schema lets a group without `cIndOp` or the final-consumer flag through, so `createNfse` checks these two itself.
 
 The official texts promise no rejection for a note without the group only until 31/12/2026. The date it becomes mandatory depends on the regime and the service code, so the package does not decide it by a date. Set `ibsCbsObrigatorio: true` once it applies to the company: `createNfse` then refuses to start without `servico.ibsCbs`.
 
@@ -118,7 +120,9 @@ for (const item of await nfse.reprocessarPendentes()) {
 }
 ```
 
-It sends each pending request again with the same signed DPS. A DPS the Sefin already turned into a note comes back as that note, never as a second one. It also asks the Sefin (`GET /dps/{id}`) about any key left open for more than ten minutes with nothing waiting for it: a crash, an unclear answer, or a pending entry that could not be saved. `liberada` means the Sefin has no note for that DPS and nothing waits for it, so the key is free for a new `emitir`.
+It sends each pending request again with the same signed DPS. A DPS the Sefin already turned into a note comes back as that note, never as a second one. It also asks the Sefin (`GET /dps/{id}`) about any key left open for more than ten minutes with nothing waiting for it: a crash, an unclear answer, or a pending entry that could not be saved.
+
+A DPS id holds only the municipality, the CNPJ, the series and the number. If a number is used twice, for example by a counter restored from a backup or a series shared with another system, the note found by the id is another customer's. The package therefore chooses the DPS issue time (`dhEmi`) before the POST and keeps it in the ledger beside the id. It accepts a found note only when the `dhEmi` of the DPS embedded in it is the same. When it differs, the package never records or returns that note. It frees the key, logs the error event `nfse.dps.de_outra_nota`, and the result is `liberada`, so the next `emitir` takes a new number. `liberada` means the Sefin has no note for that DPS and nothing waits for it, so the key is free for a new `emitir`.
 
 Drain `pendentes` before you install a renewed certificate: the stored DPS were signed with the old one.
 
@@ -153,7 +157,7 @@ The national DANFSe API is suspended since 03/08/2026 (NT 008), so the package d
 | `@cordwood/nfse/firestore` | `createFirestoreDpsCounter(db)`: the next number in a Firestore transaction. `createFirestoreRetryStore(db)`: the ledger and the pending requests. `firebase-admin` is an optional peer. |
 | `@cordwood/nfse` | `createInMemoryDpsCounter()` and `createInMemoryRetryStore()`, for tests. They forget everything on restart. |
 
-The Firestore collections are `nfseCounters`, `nfseNotas` and `nfsePendentes`. Pass `{ counters, notas, pendentes }` to rename them. The client rules must deny all three: only the server reads them.
+The Firestore collections are `nfseCounters`, `nfseNotas` and `nfsePendentes`. Pass `{ counters, notas, pendentes }` to rename them. For a series another system already used, pass `start`, the last number it used, to `createFirestoreDpsCounter`. A series with no counter document yet then starts after it, and a counter already in Firestore keeps its own number. The client rules must deny all three: only the server reads them.
 
 One store can serve both environments. The package keys every note and pending request by `ambiente`, and the counter counts each environment apart, so an invoice tested in produção restrita never counts as issued in production.
 

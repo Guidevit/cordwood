@@ -59,10 +59,13 @@ export type IbsCbs = {
   cCredPres?: string;
   /** Regular taxation (`gTribRegular`). */
   tributacaoRegular?: { cst: string; cClassTrib: string };
-  /** The customer is the final consumer. */
-  consumidorFinal?: boolean;
-  /** Operation indicator (`cIndOp`), 6 digits. */
-  cIndOp?: string;
+  /**
+   * The customer is the final consumer. Required: once the group is sent, every field the
+   * official notice of 29/10/2026 asks for must be there, and the schema lets this one through.
+   */
+  consumidorFinal: boolean;
+  /** Operation indicator (`cIndOp`), 6 digits. Required for the same reason. */
+  cIndOp: string;
   /** Operation type (`tpOper`), 1 to 5. */
   tpOper?: 1 | 2 | 3 | 4 | 5;
 };
@@ -113,18 +116,23 @@ export interface DpsCounter {
  * others are final.
  */
 export type Nota =
-  /** A call holds the key. `idDps` is set once the DPS has its number. `desde` is epoch ms. */
-  | { status: "emitindo"; desde: number; idDps?: string }
+  /**
+   * A call holds the key. `idDps` and `dhEmi` are set once the DPS has its number. `desde` and
+   * `dhEmi` are epoch ms. `dhEmi` is the DPS's issue time: a note found by `idDps` is this key's
+   * only if its embedded DPS has the same `dhEmi`, since the id alone repeats when a number is
+   * used twice.
+   */
+  | { status: "emitindo"; desde: number; idDps?: string; dhEmi?: number }
   /**
    * The answer is unknown: a timeout, an unclear answer, a failure after the POST started. It
    * waits for `reprocessarPendentes`. `motivo` is an error name or a code, never a message.
    */
-  | { status: "pendente"; desde: number; idDps: string; motivo: string }
+  | { status: "pendente"; desde: number; idDps: string; dhEmi: number; motivo: string }
   | { status: "emitida"; idDps: string; chaveAcesso: string; xml: string }
   /** Authorized, but the answer could not be read. Never issued again. */
   | { status: "ilegivel"; idDps: string; chaveAcesso: string; xml?: string }
   /** Refused by the Receita. Issued again only when the caller asks with `repetirRejeitada`. */
-  | { status: "rejeitada"; codigo: string; idDps?: string };
+  | { status: "rejeitada"; codigo: string; idDps?: string; dhEmi?: number };
 
 /**
  * The package's persistence besides the counter. It holds two things:

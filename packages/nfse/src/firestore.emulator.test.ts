@@ -47,7 +47,7 @@ describe("createFirestoreRetryStore", () => {
   it("writes, lists the open notes and releases", async () => {
     const open = `in_${randomUUID()}`;
     const done = `in_${randomUUID()}`;
-    await store.write(open, { status: "pendente", desde: 2, idDps: "DPS1", motivo: "timeout" });
+    await store.write(open, { status: "pendente", desde: 2, idDps: "DPS1", dhEmi: 2000, motivo: "timeout" });
     await store.write(done, { status: "emitida", idDps: "DPS2", chaveAcesso: "c", xml: "<NFSe/>" });
     const keys = (await store.open()).map((entry) => entry.key);
     expect(keys).toContain(open);
@@ -71,6 +71,12 @@ describe("createFirestoreRetryStore", () => {
     expect(taken.filter(Boolean)).toHaveLength(1);
     expect(await store.take(key, "rejeitada", { status: "emitindo", desde: 7 })).toBe(false);
     expect(await store.take(`in_${randomUUID()}`, "rejeitada", { status: "emitindo", desde: 8 })).toBe(false);
+  });
+
+  it("starts a new series after the last number another system used", async () => {
+    const counter = createFirestoreDpsCounter(db, { ...options, start: 41 });
+    expect(await counter.next({ ambiente: "producao", cnpj: "12345678000195", serie: "00009" })).toBe("42");
+    expect(() => createFirestoreDpsCounter(db, { start: -1 })).toThrow(/start/);
   });
 
   it("counts each environment apart", async () => {

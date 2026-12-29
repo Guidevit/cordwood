@@ -10,6 +10,11 @@ export type FirestoreNfseOptions = {
   notas?: string;
   /** The pending requests, one document per entry. Default `nfsePendentes`. */
   pendentes?: string;
+  /**
+   * For a series already in use elsewhere: the last number that system used. A counter with no
+   * document yet starts after it. Default 0. A counter already in Firestore keeps its own number.
+   */
+  start?: number;
 };
 
 // A Firestore document id cannot hold a slash, and `.` or `..` alone are reserved.
@@ -21,12 +26,14 @@ const docId = (value: string) => encodeURIComponent(value).replaceAll(".", "%2E"
  */
 export function createFirestoreDpsCounter(db: Firestore, options: FirestoreNfseOptions = {}): DpsCounter {
   const collection = db.collection(options.counters ?? "nfseCounters");
+  const start = options.start ?? 0;
+  if (!Number.isSafeInteger(start) || start < 0) throw new Error("start must be a whole number, 0 or more");
   return {
     next({ ambiente, cnpj, serie }) {
       const ref = collection.doc(docId(`${ambiente}_${cnpj}_${serie}`));
       return db.runTransaction(async (tx) => {
         const snapshot = await tx.get(ref);
-        const last = snapshot.exists ? Number(snapshot.get("last")) : 0;
+        const last = snapshot.exists ? Number(snapshot.get("last")) : start;
         if (!Number.isSafeInteger(last) || last < 0) throw new Error(`counter ${ref.id} holds no number`);
         const value = last + 1;
         tx.set(ref, { ambiente, cnpj, serie, last: value, updatedAt: new Date() });

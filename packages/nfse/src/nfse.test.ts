@@ -9,7 +9,7 @@ import {
   type ReplayItem,
 } from "open-nfse";
 import { NfseClientFake } from "open-nfse/testing";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NfseError, NfseInvalida, NfseRejeitada } from "./errors.js";
 import { createInMemoryDpsCounter, createInMemoryRetryStore } from "./memory.js";
 import { createNfse, createNfseWith, openRetryStore, semDados, type Cliente } from "./nfse.js";
@@ -113,11 +113,19 @@ beforeEach(() => {
   };
 });
 
-/** The DPS id the ledger holds for an open key. */
-async function idDpsOf(key: string): Promise<string> {
+/** The DPS id and issue time the ledger holds for an open key. */
+async function dpsOf(key: string): Promise<{ idDps: string; dhEmi: number }> {
   const nota = (await store.open()).find((entry) => entry.key === K(key))?.nota;
-  if (!nota || (nota.status !== "pendente" && nota.status !== "emitindo") || !nota.idDps) throw new Error("no open DPS");
-  return nota.idDps;
+  if (!nota || (nota.status !== "pendente" && nota.status !== "emitindo") || !nota.idDps || !nota.dhEmi)
+    throw new Error("no open DPS");
+  return { idDps: nota.idDps, dhEmi: nota.dhEmi };
+}
+const idDpsOf = async (key: string) => (await dpsOf(key)).idDps;
+
+/** The DPS id and issue time embedded in a note the fake issued. */
+async function dpsOfNote(chaveAcesso: string): Promise<{ idDps: string; dhEmi: number }> {
+  const { infDPS } = (await fake.fetchByChave(chaveAcesso)).nfse.infNFSe.DPS;
+  return { idDps: infDPS.Id, dhEmi: infDPS.dhEmi.getTime() };
 }
 
 describe("emitir", () => {
@@ -311,8 +319,7 @@ describe("repetirRejeitada", () => {
     const nfse = createNfseWith(client, config);
     const issued = await nfse.emitir(input("in_31"));
     if (issued.status !== "emitida") throw new Error("expected a note");
-    const idDps = (await fake.fetchByChave(issued.chaveAcesso)).nfse.infNFSe.DPS.infDPS.Id;
-    await store.write(K("in_31"), { status: "rejeitada", codigo: "E0014", idDps });
+    await store.write(K("in_31"), { status: "rejeitada", codigo: "E0014", ...(await dpsOfNote(issued.chaveAcesso)) });
     expect(await nfse.emitir(input("in_31", { repetirRejeitada: true }))).toEqual(issued);
     expect(calls.posts).toBe(1);
   });
@@ -404,8 +411,7 @@ describe("reprocessarPendentes", () => {
     await nfse.emitir(input("in_10"));
     // Young, it is left alone: the Sefin may not show the note yet.
     expect(await nfse.reprocessarPendentes()).toEqual([]);
-    const idDps = await idDpsOf("in_10");
-    await store.write(K("in_10"), { status: "pendente", desde: OLD(), idDps, motivo: "TimeoutError" });
+    await store.write(K("in_10"), { status: "pendente", desde: OLD(), ...(await dpsOf("in_10")), motivo: "TimeoutError" });
     expect(await nfse.reprocessarPendentes()).toEqual([
       { tipo: "emissao", idempotencyKey: "in_10", resultado: "liberada" },
     ]);
@@ -417,8 +423,7 @@ describe("reprocessarPendentes", () => {
     const issued = await nfse.emitir(input("in_11"));
     if (issued.status !== "emitida") throw new Error("expected a note");
     // A crash: the ledger still says `emitindo`, eleven minutes ago, with the DPS id.
-    const idDps = (await fake.fetchByChave(issued.chaveAcesso)).nfse.infNFSe.DPS.infDPS.Id;
-    await store.write(K("in_11"), { status: "emitindo", desde: OLD(), idDps });
+    await store.write(K("in_11"), { status: "emitindo", desde: OLD(), ...(await dpsOfNote(issued.chaveAcesso)) });
     expect(await nfse.reprocessarPendentes()).toEqual([
       { tipo: "emissao", idempotencyKey: "in_11", resultado: "emitida", chaveAcesso: issued.chaveAcesso },
     ]);
@@ -429,6 +434,92 @@ describe("reprocessarPendentes", () => {
     await store.write(K("in_12"), { status: "emitindo", desde: Date.now() });
     expect(await nfse.reprocessarPendentes()).toEqual([]);
     expect((await store.open()).map((e) => e.key)).toEqual([K("in_12")]);
+  });
+});
+
+describe("a note found by its DPS id", () => {
+  /**
+   * A number used twice: a counter that always answers 1, as one restored from a backup would.
+   * The first key issues a note; the second key's DPS has the same id and a later `dhEmi`.
+   */
+  async function collision() {
+    const reused: DpsCounter = { next: async () => "1" };
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-29T10:00:00Z"));
+    const { client, calls } = counted(fake);
+    const nfse = createNfseWith(client, { ...config, numeracao: reused });
+    const other = await nfse.emitir(input("in_other"));
+    if (other.status !== "emitida") throw new Error("expected a note");
+    vi.setSystemTime(new Date("2026-12-29T10:05:00Z"));
+    return { nfse, other, calls };
+  }
+  afterEach(() => vi.useRealTimers());
+
+  it("is never taken for this key when the first POST answers E0014", async () => {
+    const { nfse, other } = await collision();
+    fake.failNextEmit({ kind: "rejection", codigo: "E0014", descricao: "DPS já existe" });
+    expect(await nfse.emitir(input("in_70"))).toMatchObject({ status: "pendente", motivo: "E0014" });
+    const mine = await dpsOf("in_70");
+    expect(mine.idDps).toBe((await dpsOfNote(other.chaveAcesso)).idDps);
+
+    vi.setSystemTime(new Date("2026-12-29T10:20:00Z"));
+    expect(await nfse.reprocessarPendentes()).toEqual([
+      { tipo: "emissao", idempotencyKey: "in_70", resultado: "liberada", motivo: "foreign_note" },
+    ]);
+    expect(logs.some((l) => l.nivel === "error" && l.evento === "nfse.dps.de_outra_nota")).toBe(true);
+    // The key is free: the next call issues this customer's own note.
+    const own = createNfseWith(counted(fake).client, config);
+    const result = await own.emitir(input("in_70"));
+    expect(result.status === "emitida" && result.chaveAcesso !== other.chaveAcesso).toBe(true);
+  });
+
+  it("frees the key when open-nfse's replay finds the id's note is another DPS's", async () => {
+    const { client } = counted(fake);
+    let idDps = "";
+    const replaying: Cliente = {
+      ...client,
+      // open-nfse compares the signatures, sees another DPS, and answers failed_permanent.
+      replayPendingEvents: async (pending) => {
+        for (const entry of (await pending?.list()) ?? []) await pending?.delete(entry.id);
+        const error = new ReceitaRejectionError({ mensagens: [{ codigo: "E0014", descricao: "DPS já existe" }] });
+        return [{ id: `emission:${idDps}`, status: "failed_permanent", error }];
+      },
+    };
+    const nfse = createNfseWith(replaying, config);
+    fake.failNextEmit({ kind: "transient" });
+    await nfse.emitir(input("in_71"));
+    idDps = await idDpsOf("in_71");
+    const now = new Date();
+    await openRetryStore(store, "producao_restrita").save({
+      id: `emission:${idDps}`,
+      kind: "emission",
+      idDps,
+      emitenteCnpj: CNPJ,
+      serie: "00001",
+      nDPS: "1",
+      xmlAssinado: "<DPS/>",
+      firstAttemptAt: now,
+      lastAttemptAt: now,
+      lastError: { message: "timeout", errorName: "TimeoutError", transient: true },
+    });
+    expect(await nfse.reprocessarPendentes()).toEqual([
+      { tipo: "emissao", idempotencyKey: "in_71", resultado: "liberada", motivo: "E0014" },
+    ]);
+    expect(await store.open()).toEqual([]);
+    expect((await nfse.emitir(input("in_71"))).status).toBe("emitida");
+  });
+
+  it("is never returned by repetirRejeitada, which takes a new number instead", async () => {
+    const { nfse, other, calls } = await collision();
+    const theirs = await dpsOfNote(other.chaveAcesso);
+    // A refused key whose DPS id is the other note's, issued five minutes earlier.
+    await store.write(K("in_72"), { status: "rejeitada", codigo: "E0014", idDps: theirs.idDps, dhEmi: Date.now() });
+    const posts = calls.posts;
+    const own = createNfseWith(counted(fake).client, config);
+    const result = await own.emitir(input("in_72", { repetirRejeitada: true }));
+    expect(result.status === "emitida" && result.chaveAcesso !== other.chaveAcesso).toBe(true);
+    expect(calls.posts).toBe(posts);
+    void nfse;
   });
 });
 
@@ -465,14 +556,23 @@ describe("cancelar", () => {
 describe("IBS/CBS", () => {
   it("sends the group when the service has one", async () => {
     const { client, calls } = counted(fake);
-    const servico = { ...config.servico, ibsCbs: { cst: "000", cClassTrib: "000001", consumidorFinal: true } };
+    const servico = { ...config.servico, ibsCbs: { cst: "000", cClassTrib: "000001", consumidorFinal: true, cIndOp: "030101" } };
     const nfse = createNfseWith(client, { ...config, servico });
     expect((await nfse.emitir(input("in_50"))).status).toBe("emitida");
-    expect(calls.params[0]).toMatchObject({ ibsCbs: { classificacao: { CST: "000", cClassTrib: "000001" }, indFinal: "1" } });
+    expect(calls.params[0]).toMatchObject({
+      ibsCbs: { classificacao: { CST: "000", cClassTrib: "000001" }, indFinal: "1", cIndOp: "030101" },
+    });
   });
 
   it("refuses to start without it when the config makes it mandatory", () => {
     expect(() => createNfseWith(counted(fake).client, { ...config, ibsCbsObrigatorio: true })).toThrow(/ibsCbs/);
+  });
+
+  it("refuses a group without consumidorFinal or cIndOp, which the schema would let through", () => {
+    const partial = { cst: "000", cClassTrib: "000001" } as never;
+    expect(() => createNfseWith(counted(fake).client, { ...config, servico: { ...config.servico, ibsCbs: partial } })).toThrow(
+      /cIndOp/,
+    );
   });
 });
 
@@ -487,7 +587,7 @@ describe("environments", () => {
     expect((await producao.emitir(input("in_60"))).status).toBe("emitida");
     fake.failNextEmit({ kind: "transient" });
     await restrita.emitir(input("in_61"));
-    await store.write(K("in_61"), { status: "pendente", desde: OLD(), idDps: await idDpsOf("in_61"), motivo: "x" });
+    await store.write(K("in_61"), { status: "pendente", desde: OLD(), ...(await dpsOf("in_61")), motivo: "x" });
     expect(await producao.reprocessarPendentes()).toEqual([]);
   });
 });

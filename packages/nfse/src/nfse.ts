@@ -126,9 +126,12 @@ export function createNfseWith(client: Cliente, config: NfseConfig): Nfse {
     if (existing) {
       const answer = answerFor(existing, input);
       if (answer) return answer;
-      // A refused key the caller asked to try again. First make sure no note came of it.
-      const found = existing.status === "rejeitada" && existing.idDps ? await lookUp(key, existing.idDps) : "none";
-      if (found !== "none") return found;
+      // A refused key the caller asked to try again. First make sure no note of this key came of
+      // it. A note of another DPS with the same id is not ours: the key goes on to a new number.
+      if (existing.status === "rejeitada" && existing.idDps) {
+        const found = await lookUp(key, existing.idDps, existing.dhEmi);
+        if (found !== "none" && found !== "foreign") return found;
+      }
       if (!(await ledger.take(key, "rejeitada", { status: "emitindo", desde: Date.now() })))
         return { status: "pendente", motivo: "in_flight", naFila: true };
     }
@@ -158,12 +161,21 @@ export function createNfseWith(client: Cliente, config: NfseConfig): Nfse {
       throw new NfseError("the DPS counter failed");
     }
     const idDps = buildDpsId({ cLocEmi: codMunicipio, tipoInsc: "CNPJ", inscricaoFederal: cnpj, serie, nDPS });
-    await ledger.write(key, { status: "emitindo", desde: Date.now(), idDps });
+    // The XML carries the issue time to the second: choose it here and keep it beside the id.
+    const dhEmi = Math.floor(Date.now() / 1000) * 1000;
+    await ledger.write(key, { status: "emitindo", desde: Date.now(), idDps, dhEmi });
 
     // 3. One POST. The checks already ran, so they are skipped here.
     let result: OpenEmitirResult<"nt009">;
     try {
-      result = await client.emitir({ ...params, nDPS, dryRun: false, skipValidation: true, skipCepValidation: true });
+      result = await client.emitir({
+        ...params,
+        nDPS,
+        dhEmi: new Date(dhEmi),
+        dryRun: false,
+        skipValidation: true,
+        skipCepValidation: true,
+      });
     } catch (error) {
       if (error instanceof UnreadableAuthorizedNfseError) {
         const xml = error.xmlNfse ? { xml: error.xmlNfse } : {};
@@ -172,7 +184,7 @@ export function createNfseWith(client: Cliente, config: NfseConfig): Nfse {
         return { status: "ilegivel", chaveAcesso: error.chaveAcesso, ...xml };
       }
       if (error instanceof ReceitaRejectionError && !UNCLEAR_REJECTIONS.has(error.codigo)) {
-        await ledger.write(key, { status: "rejeitada", codigo: error.codigo, idDps });
+        await ledger.write(key, { status: "rejeitada", codigo: error.codigo, idDps, dhEmi });
         log("warn", "nfse.emitir.rejeitada", { idempotencyKey: key, codigo: error.codigo });
         throw mapError(error);
       }
@@ -185,7 +197,7 @@ export function createNfseWith(client: Cliente, config: NfseConfig): Nfse {
       // 409 from a gateway, an unclear body. The note may exist, so the key keeps its DPS id and
       // `reprocessarPendentes` asks the Sefin before anything is sent again.
       const motivo = motivoOf(error);
-      await ledger.write(key, { status: "pendente", desde: Date.now(), idDps, motivo });
+      await ledger.write(key, { status: "pendente", desde: Date.now(), idDps, dhEmi, motivo });
       log("warn", "nfse.emitir.incerta", { idempotencyKey: key, idDps, motivo });
       return { status: "pendente", motivo, naFila: true };
     }
@@ -197,13 +209,17 @@ export function createNfseWith(client: Cliente, config: NfseConfig): Nfse {
       return { status: "emitida", chaveAcesso, xml: xmlNfse };
     }
     const motivo = motivoOf(result.error);
-    await ledger.write(key, { status: "pendente", desde: Date.now(), idDps: result.pending.idDps, motivo });
+    await ledger.write(key, { status: "pendente", desde: Date.now(), idDps: result.pending.idDps, dhEmi, motivo });
     log("warn", "nfse.emitir.pendente", { idempotencyKey: key, idDps: result.pending.idDps, motivo });
     return { status: "pendente", motivo, naFila: true };
   }
 
-  /** The note a DPS became, if the Sefin has one: recorded under `key`. `none` when it has none. */
-  async function lookUp(key: string, idDps: string): Promise<EmitirResult | "none"> {
+  /**
+   * The note this key's DPS became, if the Sefin has one: recorded under `key`. `none` when the
+   * Sefin has no note for the id. `foreign` when it has one from another DPS with the same id (a
+   * number used twice): that note belongs to someone else, and it is never recorded or returned.
+   */
+  async function lookUp(key: string, idDps: string, dhEmi: number | undefined): Promise<EmitirResult | "none" | "foreign"> {
     let status: DpsStatusResult;
     try {
       status = await client.fetchDpsStatus(idDps);
@@ -211,15 +227,22 @@ export function createNfseWith(client: Cliente, config: NfseConfig): Nfse {
       if (error instanceof NotFoundError) return "none";
       return { status: "pendente", motivo: motivoOf(error), naFila: false };
     }
+    let found: NfseQueryResult;
     try {
-      const found = await client.fetchByChave(status.chaveAcesso);
-      await ledger.write(key, { status: "emitida", idDps, chaveAcesso: found.chaveAcesso, xml: found.xmlNfse });
-      return { status: "emitida", chaveAcesso: found.chaveAcesso, xml: found.xmlNfse };
+      found = await client.fetchByChave(status.chaveAcesso);
     } catch (error) {
       if (defaultIsTransient(error)) return { status: "pendente", motivo: motivoOf(error), naFila: false };
-      await ledger.write(key, { status: "ilegivel", idDps, chaveAcesso: status.chaveAcesso });
-      return { status: "ilegivel", chaveAcesso: status.chaveAcesso };
+      // A note exists for the id, but it cannot be read, so it cannot be shown to be this key's.
+      log("error", "nfse.dps.nao_verificada", { idempotencyKey: key, idDps, motivo: motivoOf(error) });
+      return { status: "pendente", motivo: "unverified", naFila: false };
     }
+    const issuedAt = found.nfse.infNFSe.DPS.infDPS.dhEmi;
+    if (dhEmi === undefined || !(issuedAt instanceof Date) || issuedAt.getTime() !== dhEmi) {
+      log("error", "nfse.dps.de_outra_nota", { idempotencyKey: key, idDps });
+      return "foreign";
+    }
+    await ledger.write(key, { status: "emitida", idDps, chaveAcesso: found.chaveAcesso, xml: found.xmlNfse });
+    return { status: "emitida", chaveAcesso: found.chaveAcesso, xml: found.xmlNfse };
   }
 
   async function cancelar(
@@ -255,9 +278,10 @@ export function createNfseWith(client: Cliente, config: NfseConfig): Nfse {
     const before = new Map((await openStore.list()).map((entry) => [entry.id, entry]));
     const items = await client.replayPendingEvents(openStore);
     const open = await ledger.open();
-    const keyOf = new Map<string, string>();
-    for (const { key, nota } of open) {
-      if ((nota.status === "emitindo" || nota.status === "pendente") && nota.idDps) keyOf.set(nota.idDps, key);
+    const keyOf = new Map<string, { key: string; nota: Nota }>();
+    for (const entry of open) {
+      const { nota } = entry;
+      if ((nota.status === "emitindo" || nota.status === "pendente") && nota.idDps) keyOf.set(nota.idDps, entry);
     }
     const out: Reprocessado[] = [];
     const settled = new Set<string>();
@@ -275,12 +299,12 @@ export function createNfseWith(client: Cliente, config: NfseConfig): Nfse {
         continue;
       }
       settled.add(entry.idDps);
-      const key = keyOf.get(entry.idDps);
-      if (!key) {
+      const owner = keyOf.get(entry.idDps);
+      if (!owner) {
         log("warn", "nfse.reprocessar.sem_chave", { idDps: entry.idDps, status: item.status });
         continue;
       }
-      out.push(await settleEmission(key, entry.idDps, item));
+      out.push(await settleEmission(owner.key, owner.nota, entry.idDps, item));
     }
 
     // Entries the replay skipped (their `notBefore` is ahead) still wait in the store.
@@ -298,7 +322,7 @@ export function createNfseWith(client: Cliente, config: NfseConfig): Nfse {
     return out;
   }
 
-  async function settleEmission(key: string, idDps: string, item: ReplayItem): Promise<Reprocessado> {
+  async function settleEmission(key: string, nota: Nota, idDps: string, item: ReplayItem): Promise<Reprocessado> {
     const base = { tipo: "emissao" as const, idempotencyKey: key };
     switch (item.status) {
       case "success_emission": {
@@ -313,13 +337,19 @@ export function createNfseWith(client: Cliente, config: NfseConfig): Nfse {
       }
       case "still_pending": {
         const motivo = motivoOf(item.error);
-        await ledger.write(key, { status: "pendente", desde: Date.now(), idDps, motivo });
+        await ledger.write(key, { status: "pendente", desde: Date.now(), idDps, dhEmi: dhEmiOf(nota), motivo });
         return { ...base, resultado: "pendente", motivo };
       }
       case "failed_permanent": {
-        // open-nfse asked `GET /dps/{id}` first: no note came from this DPS.
+        // open-nfse asked `GET /dps/{id}` first: no note came from this DPS. With E0014, the id's
+        // note is another DPS's (a number used twice), so the key is free for a new number.
         const codigo = motivoOf(item.error);
-        await ledger.write(key, { status: "rejeitada", codigo, idDps });
+        if (codigo === "E0014") {
+          await ledger.release(key);
+          log("error", "nfse.dps.de_outra_nota", { idempotencyKey: key, idDps });
+          return { ...base, resultado: "liberada", motivo: codigo };
+        }
+        await ledger.write(key, { status: "rejeitada", codigo, idDps, dhEmi: dhEmiOf(nota) });
         return { ...base, resultado: "rejeitada", motivo: codigo };
       }
       default:
@@ -334,11 +364,11 @@ export function createNfseWith(client: Cliente, config: NfseConfig): Nfse {
       await ledger.release(key);
       return { ...base, resultado: "liberada" };
     }
-    const found = await lookUp(key, nota.idDps);
-    if (found === "none") {
+    const found = await lookUp(key, nota.idDps, nota.dhEmi);
+    if (found === "none" || found === "foreign") {
       await ledger.release(key);
       log("info", "nfse.reprocessar.liberada", { idempotencyKey: key, idDps: nota.idDps });
-      return { ...base, resultado: "liberada" };
+      return { ...base, resultado: "liberada", ...(found === "foreign" ? { motivo: "foreign_note" } : {}) };
     }
     if (found.status === "pendente") return { ...base, resultado: "pendente", motivo: found.motivo };
     return { ...base, resultado: found.status, chaveAcesso: found.chaveAcesso };
@@ -363,6 +393,12 @@ export function createNfseWith(client: Cliente, config: NfseConfig): Nfse {
   }
 
   return { emitir, cancelar, pdf, reprocessarPendentes, municipioAderente, close: () => client.close() };
+}
+
+function dhEmiOf(nota: Nota): number {
+  return (nota.status === "emitindo" || nota.status === "pendente" || nota.status === "rejeitada") && nota.dhEmi
+    ? nota.dhEmi
+    : 0;
 }
 
 /** The answer a key already in the ledger gives, or `undefined` to issue it again. */
@@ -458,8 +494,8 @@ function ibsCbs(group: IbsCbs): IbsCbsInputNt009 {
         ? { tributacaoRegular: { CSTReg: group.tributacaoRegular.cst, cClassTribReg: group.tributacaoRegular.cClassTrib } }
         : {}),
     },
-    ...(group.consumidorFinal !== undefined ? { indFinal: (group.consumidorFinal ? "1" : "0") as IndicadorFinal } : {}),
-    ...(group.cIndOp ? { cIndOp: group.cIndOp } : {}),
+    indFinal: (group.consumidorFinal ? "1" : "0") as IndicadorFinal,
+    cIndOp: group.cIndOp,
     ...(group.tpOper ? { tpOper: String(group.tpOper) as TipoOperacao } : {}),
   };
 }
@@ -497,6 +533,9 @@ function checkConfig(config: NfseConfig): void {
   if (opSimpNac !== 3 && regApTribSN) throw new NfseError("regime.regApTribSN is only for ME/EPP (E0162)");
   if (config.ibsCbsObrigatorio && !config.servico.ibsCbs)
     throw new NfseError("ibsCbsObrigatorio is set and servico.ibsCbs is missing");
+  const group = config.servico.ibsCbs;
+  if (group && (typeof group.consumidorFinal !== "boolean" || !/^\d{6}$/.test(group.cIndOp ?? "")))
+    throw new NfseError("servico.ibsCbs needs consumidorFinal and a 6-digit cIndOp");
   if (!config.numeracao || !config.pendentes) throw new NfseError("numeracao and pendentes are required");
 }
 
