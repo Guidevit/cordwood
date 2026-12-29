@@ -32,6 +32,7 @@ const NAMED: Record<string, string[]> = {
   changelog: ["createChangelog", "status", "markRead", "subscribe", "unsubscribe", "applyMailEvents", "SendStopped", "oneClickUrl", "unsubscribePath", "forget"],
   experiments: ["createExperiments", "defineExperiments", "createVisitors", "sampleSize", "perArm", "expose", "convert", "isRobot", "isPrefetch", "refusesTracking", "mismatch", "reached"],
   tour: ["createTours", "seen", "end", "useTour", "replayTour", "useCanReplay", "replay"],
+  nfse: ["createNfse", "createFirestoreDpsCounter", "createFirestoreRetryStore", "emitir", "reprocessarPendentes", "cancelar", "municipioAderente", "NfseRejeitada", "NfseInvalida", "naFila"],
 };
 
 describe("the cordwood skill", () => {

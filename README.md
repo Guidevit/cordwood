@@ -17,6 +17,7 @@ Cordwood is firewood cut to length and stacked, ready for the fire.
 | [`@cordwood/experiments`](packages/experiments) | A/B tests: a stable arm per visitor, exposures and conversions counted once, and each arm compared with the control. | `firebase-admin` (peer) |
 | [`@cordwood/tour`](packages/tour) | Guided tours: which each person has seen, and a headless controller that opens and walks the steps. | `@cordwood/firebase`, `firebase-admin` (peer), `react` (optional peer) |
 | [`@cordwood/billing`](packages/billing) | Stripe subscriptions per tenant: Checkout, the customer portal, a verified webhook and the subscription mirrored in Firestore. | `@cordwood/firebase`, `firebase-admin` and `stripe` (peers) |
+| [`@cordwood/nfse`](packages/nfse) | Issues the national NFS-e (Padrão Nacional) for each payment with your own A1 certificate, with no broker: emit once per invoice, cancel, the DANFSe PDF and pending retries. | `open-nfse`, `firebase-admin` (optional peer) |
 
 Each is on npm, under the `@cordwood` scope.
 
